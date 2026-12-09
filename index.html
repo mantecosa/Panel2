@@ -76,13 +76,28 @@
 
   <script>
     const API = "/.netlify/functions/panel";
+    const EMAIL_CACHE_KEY = "panel_user_emails_v1";
     let savedPass = sessionStorage.getItem("panel_pass") || "";
     let currentUser = null;
-    let pageHistory = [""]; // Stack de pageTokens para Gmail
+    let pageHistory = [""];
     let currentPageIndex = 0;
     let nextToken = null;
 
     const $ = (id) => document.getElementById(id);
+
+    function getEmailCache() {
+      try { return JSON.parse(localStorage.getItem(EMAIL_CACHE_KEY) || "{}"); }
+      catch { return {}; }
+    }
+
+    function setCachedEmail(userId, email) {
+      if (!email) return;
+      try {
+        const cache = getEmailCache();
+        cache[userId] = email;
+        localStorage.setItem(EMAIL_CACHE_KEY, JSON.stringify(cache));
+      } catch {}
+    }
 
     async function callPanel(payload) {
       const res = await fetch(API, {
@@ -100,7 +115,6 @@
       return data;
     }
 
-    // Login
     $("loginForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       $("loginErr").textContent = "";
@@ -126,6 +140,7 @@
     $("backBtn").addEventListener("click", () => {
       $("inboxBox").classList.add("hidden");
       $("usersBox").classList.remove("hidden");
+      loadUsers();
     });
 
     $("reloadInboxBtn").addEventListener("click", () => loadInbox());
@@ -155,12 +170,30 @@
       loadUsers();
     }
 
+    async function resolveUserEmail(u, titleEl) {
+      try {
+        const prof = await callPanel({
+          action: "get_profile",
+          userId: u.userId,
+          provider: u.provider,
+        });
+        if (prof.email) {
+          u.email = prof.email;
+          setCachedEmail(u.userId, prof.email);
+          titleEl.textContent = prof.email;
+          return;
+        }
+      } catch {}
+      titleEl.textContent = `ID: ${u.userId} (abrir para detectar correo)`;
+    }
+
     async function loadUsers() {
       $("usersStatus").textContent = "Cargando usuarios desde Composio...";
       $("usersList").innerHTML = "";
       try {
         const data = await callPanel({ action: "list_users" });
         const users = data.users || [];
+        const cache = getEmailCache();
         $("usersStatus").textContent = `Total conectados: ${users.length}`;
 
         if (!users.length) {
@@ -169,11 +202,17 @@
         }
 
         users.forEach((u) => {
+          const knownEmail = u.email || cache[u.userId] || "";
+          if (knownEmail) u.email = knownEmail;
+
           const div = document.createElement("div");
           div.className = "user-item";
           div.innerHTML = `
             <div>
-              <div style="font-weight:700; color:#fff; margin-bottom:4px;">ID: ${u.userId}</div>
+              <div class="user-email" style="font-weight:700; color:#fff; margin-bottom:2px;">
+                ${escapeHtml(knownEmail || "Detectando correo...")}
+              </div>
+              <div class="meta" style="margin-bottom:4px;">ID: ${escapeHtml(u.userId)}</div>
               <div class="row">
                 <span class="badge ${u.provider}">${u.provider}</span>
                 <span class="badge active">${u.status}</span>
@@ -184,6 +223,10 @@
           `;
           div.querySelector("button").addEventListener("click", () => openUserInbox(u));
           $("usersList").appendChild(div);
+
+          if (!knownEmail && u.status === "ACTIVE") {
+            void resolveUserEmail(u, div.querySelector(".user-email"));
+          }
         });
       } catch (err) {
         $("usersStatus").textContent = `Error: ${err.message}`;
@@ -197,8 +240,14 @@
       nextToken = null;
       $("usersBox").classList.add("hidden");
       $("inboxBox").classList.remove("hidden");
-      $("inboxTitle").textContent = `${user.userId} (${user.provider.toUpperCase()})`;
+      $("inboxTitle").textContent = `${user.email || user.userId} (${user.provider.toUpperCase()})`;
       loadInbox();
+    }
+
+    function extractEmailAddress(rawHeader) {
+      if (!rawHeader) return "";
+      const match = String(rawHeader).match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+      return match ? match[0].toLowerCase() : "";
     }
 
     function normalizeMessages(raw, provider) {
@@ -206,32 +255,50 @@
       if (provider === "outlook") {
         const list = payload.value || payload.messages || payload.items || [];
         const hasMore = Boolean(payload["@odata.nextLink"] || list.length === 15);
-        return {
-          next: hasMore ? String((currentPageIndex + 1) * 15) : null,
-          messages: list.map((m) => ({
+        let detectedTo = "";
+
+        const messages = list.map((m) => {
+          if (!detectedTo && Array.isArray(m.toRecipients) && m.toRecipients[0]?.emailAddress?.address) {
+            detectedTo = m.toRecipients[0].emailAddress.address;
+          }
+          return {
             id: m.id,
             subject: m.subject || "(Sin asunto)",
             from: m.from?.emailAddress?.address || m.sender?.emailAddress?.address || "Desconocido",
             date: m.receivedDateTime || "",
             snippet: m.bodyPreview || "",
-          })),
+          };
+        });
+
+        return {
+          next: hasMore ? String((currentPageIndex + 1) * 15) : null,
+          detectedTo,
+          messages,
         };
       }
 
       const list = payload.messages || payload.items || [];
+      let detectedTo = "";
+
+      const messages = list.map((m) => {
+        const headers = m.payload?.headers || [];
+        const getH = (name) => headers.find((h) => h.name?.toLowerCase() === name)?.value || "";
+        if (!detectedTo) {
+          detectedTo = extractEmailAddress(m.to || getH("to") || getH("delivered-to"));
+        }
+        return {
+          id: m.id || m.messageId,
+          subject: m.subject || getH("subject") || "(Sin asunto)",
+          from: m.sender || m.from || getH("from") || "Desconocido",
+          date: m.messageTimestamp || getH("date") || "",
+          snippet: m.snippet || m.preview?.body || m.messageText || "",
+        };
+      });
+
       return {
         next: payload.nextPageToken || payload.next_page_token || null,
-        messages: list.map((m) => {
-          const headers = m.payload?.headers || [];
-          const getH = (name) => headers.find((h) => h.name?.toLowerCase() === name)?.value || "";
-          return {
-            id: m.id || m.messageId,
-            subject: m.subject || getH("subject") || "(Sin asunto)",
-            from: m.sender || m.from || getH("from") || "Desconocido",
-            date: m.messageTimestamp || getH("date") || "",
-            snippet: m.snippet || m.preview?.body || m.messageText || "",
-          };
-        }),
+        detectedTo,
+        messages,
       };
     }
 
@@ -251,7 +318,14 @@
           skip: currentUser.provider === "outlook" ? currentPageIndex * 15 : 0,
         });
 
-        const { messages, next } = normalizeMessages(raw, currentUser.provider);
+        const { messages, next, detectedTo } = normalizeMessages(raw, currentUser.provider);
+
+        if (!currentUser.email && detectedTo) {
+          currentUser.email = detectedTo;
+          setCachedEmail(currentUser.userId, detectedTo);
+          $("inboxTitle").textContent = `${detectedTo} (${currentUser.provider.toUpperCase()})`;
+        }
+
         nextToken = next;
         $("nextPageBtn").disabled = !nextToken;
         $("inboxStatus").textContent = `Mostrando ${messages.length} mensajes`;
@@ -315,4 +389,4 @@
     }
   </script>
 </body>
-  </html>
+</html>
