@@ -71,9 +71,16 @@ export const handler = async (event) => {
             ? "outlook"
             : "gmail";
 
+        const metaEmail =
+          acc.metadata?.email ||
+          acc.connectionParams?.email ||
+          acc.member?.email ||
+          "";
+
         return {
           accountId: acc.id,
           userId: acc.user_id || acc.userId || acc.entityId || acc.id,
+          email: metaEmail,
           provider: detectedProvider,
           status: acc.status || "UNKNOWN",
           createdAt: acc.created_at || acc.createdAt || "",
@@ -87,7 +94,48 @@ export const handler = async (event) => {
       };
     }
 
-    // 2. Leer bandeja de entrada paginada
+    // 2. Obtener dirección de correo real del usuario conectado
+    if (action === "get_profile") {
+      const isOutlook = provider === "outlook";
+      const toolSlug = isOutlook ? "OUTLOOK_GET_PROFILE" : "GMAIL_GET_PROFILE";
+
+      const res = await fetch(
+        `https://backend.composio.dev/api/v3/tools/execute/${toolSlug}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": apiKey,
+          },
+          body: JSON.stringify({
+            user_id: userId,
+            arguments: {},
+          }),
+        }
+      );
+
+      const raw = await res.text();
+      if (!res.ok) {
+        return { statusCode: 200, headers, body: JSON.stringify({ email: "" }) };
+      }
+
+      const parsed = JSON.parse(raw);
+      const payload = parsed?.data || parsed?.response_data || parsed || {};
+      const email =
+        payload.emailAddress ||
+        payload.mail ||
+        payload.userPrincipalName ||
+        payload.email ||
+        "";
+
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({ email }),
+      };
+    }
+
+    // 3. Leer bandeja de entrada paginada
     if (action === "fetch_inbox") {
       const isOutlook = provider === "outlook";
       const toolSlug = isOutlook ? "OUTLOOK_LIST_MESSAGES" : "GMAIL_FETCH_EMAILS";
@@ -122,7 +170,7 @@ export const handler = async (event) => {
       };
     }
 
-    // 3. Eliminar mensaje (solo Gmail)
+    // 4. Eliminar mensaje (solo Gmail)
     if (action === "delete_email") {
       if (provider !== "gmail") {
         return {
