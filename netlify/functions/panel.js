@@ -1,6 +1,44 @@
 const GMAIL_AUTH_CONFIG = "ac_uqCCpBcv25m7";
 const OUTLOOK_AUTH_CONFIG = "ac_UrmpokHR_rBT";
 
+async function resolveOutlookToolSlug(apiKey, keywords, fallbackSlugs) {
+  try {
+    const res = await fetch(
+      "https://backend.composio.dev/api/v3/tools?toolkit_slug=outlook&limit=100",
+      { headers: { "x-api-key": apiKey } }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const items = Array.isArray(data.items) ? data.items : [];
+      const found = items.find((tool) => {
+        const slug = String(tool.slug || tool.name || "").toUpperCase();
+        return keywords.every((kw) => slug.includes(kw));
+      });
+      if (found?.slug) return found.slug;
+    }
+  } catch {
+    // Continuar con fallbacks
+  }
+  return fallbackSlugs[0];
+}
+
+async function executeComposioTool(apiKey, toolSlug, userId, args) {
+  return fetch(
+    `https://backend.composio.dev/api/v3/tools/execute/${toolSlug}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        user_id: userId,
+        arguments: args,
+      }),
+    }
+  );
+}
+
 export const handler = async (event) => {
   const headers = {
     "Content-Type": "application/json",
@@ -97,23 +135,15 @@ export const handler = async (event) => {
     // 2. Obtener dirección de correo real del usuario conectado
     if (action === "get_profile") {
       const isOutlook = provider === "outlook";
-      const toolSlug = isOutlook ? "OUTLOOK_GET_PROFILE" : "GMAIL_GET_PROFILE";
+      const toolSlug = isOutlook
+        ? await resolveOutlookToolSlug(
+            apiKey,
+            ["PROFILE"],
+            ["OUTLOOK_OUTLOOK_GET_PROFILE", "OUTLOOK_GET_PROFILE"]
+          )
+        : "GMAIL_GET_PROFILE";
 
-      const res = await fetch(
-        `https://backend.composio.dev/api/v3/tools/execute/${toolSlug}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-api-key": apiKey,
-          },
-          body: JSON.stringify({
-            user_id: userId,
-            arguments: {},
-          }),
-        }
-      );
-
+      const res = await executeComposioTool(apiKey, toolSlug, userId, {});
       const raw = await res.text();
       if (!res.ok) {
         return { statusCode: 200, headers, body: JSON.stringify({ email: "" }) };
@@ -138,29 +168,51 @@ export const handler = async (event) => {
     // 3. Leer bandeja de entrada paginada
     if (action === "fetch_inbox") {
       const isOutlook = provider === "outlook";
-      const toolSlug = isOutlook ? "OUTLOOK_LIST_MESSAGES" : "GMAIL_FETCH_EMAILS";
-      const toolArgs = isOutlook
-        ? { top: 15, skip: Number(skip) || 0 }
-        : {
-            max_results: 15,
-            label_ids: ["INBOX"],
-            ...(pageToken ? { page_token: pageToken } : {}),
-          };
 
-      const res = await fetch(
-        `https://backend.composio.dev/api/v3/tools/execute/${toolSlug}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-api-key": apiKey,
-          },
-          body: JSON.stringify({
-            user_id: userId,
-            arguments: toolArgs,
-          }),
+      if (isOutlook) {
+        const primarySlug = await resolveOutlookToolSlug(
+          apiKey,
+          ["LIST", "MESSAGES"],
+          ["OUTLOOK_OUTLOOK_LIST_MESSAGES", "OUTLOOK_LIST_MESSAGES"]
+        );
+        const candidates = Array.from(
+          new Set([
+            primarySlug,
+            "OUTLOOK_OUTLOOK_LIST_MESSAGES",
+            "OUTLOOK_LIST_MESSAGES",
+          ])
+        );
+
+        let lastRes = null;
+        let lastRaw = "";
+        for (const slug of candidates) {
+          const res = await executeComposioTool(apiKey, slug, userId, {
+            top: 15,
+            skip: Number(skip) || 0,
+          });
+          const raw = await res.text();
+          lastRes = res;
+          lastRaw = raw;
+          if (res.ok) {
+            return { statusCode: 200, headers, body: raw };
+          }
+          if (!raw.toLowerCase().includes("not found")) {
+            return { statusCode: res.status, headers, body: raw };
+          }
         }
-      );
+
+        return {
+          statusCode: lastRes ? lastRes.status : 404,
+          headers,
+          body: lastRaw,
+        };
+      }
+
+      const res = await executeComposioTool(apiKey, "GMAIL_FETCH_EMAILS", userId, {
+        max_results: 15,
+        label_ids: ["INBOX"],
+        ...(pageToken ? { page_token: pageToken } : {}),
+      });
 
       const raw = await res.text();
       return {
@@ -180,20 +232,9 @@ export const handler = async (event) => {
         };
       }
 
-      const res = await fetch(
-        "https://backend.composio.dev/api/v3/tools/execute/GMAIL_MOVE_TO_TRASH",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-api-key": apiKey,
-          },
-          body: JSON.stringify({
-            user_id: userId,
-            arguments: { message_id: messageId },
-          }),
-        }
-      );
+      const res = await executeComposioTool(apiKey, "GMAIL_MOVE_TO_TRASH", userId, {
+        message_id: messageId,
+      });
 
       const raw = await res.text();
       return {
