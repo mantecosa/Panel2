@@ -123,6 +123,7 @@ async function handlePanelApi(request, env) {
       provider = "gmail",
       pageToken = "",
       skip = 0,
+      searchQuery = "",
       messageId,
     } = body;
 
@@ -270,6 +271,7 @@ async function handlePanelApi(request, env) {
 
     if (action === "fetch_inbox") {
       const isOutlook = provider === "outlook";
+      const cleanQuery = String(searchQuery || "").trim();
 
       if (isOutlook) {
         const primarySlug = await resolveOutlookToolSlug(
@@ -290,11 +292,12 @@ async function handlePanelApi(request, env) {
         let lastSlug = "";
         for (const slug of candidates) {
           lastSlug = slug;
-          // No filtrar por folder para traer Inbox, Otros y Correo no deseado
-          const res = await executeComposioTool(apiKey, slug, userId, accountId, {
-            top: 20,
+          const args = {
+            top: 25,
             skip: Number(skip) || 0,
-          });
+            ...(cleanQuery ? { search: `"${cleanQuery.replace(/"/g, "")}"` } : {}),
+          };
+          const res = await executeComposioTool(apiKey, slug, userId, accountId, args);
           const raw = await res.text();
           lastRaw = raw;
           if (res.ok) {
@@ -309,21 +312,30 @@ async function handlePanelApi(request, env) {
           }
         }
 
-        // Si no devolvió mensajes, enviar detalle diagnóstico para ver qué respondió Composio
         return new Response(
           JSON.stringify({
             normalizedOutlook: [],
-            debugInfo: `Slug: ${lastSlug} | Respuesta: ${lastRaw.slice(0, 350)}`,
+            debugInfo: cleanQuery
+              ? `Sin resultados en servidor para "${cleanQuery}".`
+              : `Slug: ${lastSlug} | Respuesta: ${lastRaw.slice(0, 350)}`,
           }),
           { status: 200, headers }
         );
       }
 
-      const res = await executeComposioTool(apiKey, "GMAIL_FETCH_EMAILS", userId, accountId, {
-        max_results: 15,
-        label_ids: ["INBOX"],
+      const gmailArgs = {
+        max_results: 25,
+        ...(cleanQuery ? { query: cleanQuery } : { label_ids: ["INBOX"] }),
         ...(pageToken ? { page_token: pageToken } : {}),
-      });
+      };
+
+      const res = await executeComposioTool(
+        apiKey,
+        "GMAIL_FETCH_EMAILS",
+        userId,
+        accountId,
+        gmailArgs
+      );
 
       const raw = await res.text();
       return new Response(raw, { status: res.status, headers });
