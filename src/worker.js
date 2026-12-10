@@ -292,11 +292,17 @@ async function handlePanelApi(request, env) {
         let lastSlug = "";
         for (const slug of candidates) {
           lastSlug = slug;
-          const args = {
-            top: 25,
-            skip: Number(skip) || 0,
-            ...(cleanQuery ? { search: `"${cleanQuery.replace(/"/g, "")}"` } : {}),
-          };
+          // Microsoft Graph no admite $skip combinado con $search; en búsqueda pedimos hasta 50 coincidencias directas
+          const args = cleanQuery
+            ? {
+                top: 50,
+                search: `"${cleanQuery.replace(/"/g, "")}"`,
+              }
+            : {
+                top: 25,
+                skip: Number(skip) || 0,
+              };
+
           const res = await executeComposioTool(apiKey, slug, userId, accountId, args);
           const raw = await res.text();
           lastRaw = raw;
@@ -316,18 +322,26 @@ async function handlePanelApi(request, env) {
           JSON.stringify({
             normalizedOutlook: [],
             debugInfo: cleanQuery
-              ? `Sin resultados en servidor para "${cleanQuery}".`
+              ? `Sin resultados en Outlook para "${cleanQuery}".`
               : `Slug: ${lastSlug} | Respuesta: ${lastRaw.slice(0, 350)}`,
           }),
           { status: 200, headers }
         );
       }
 
-      const gmailArgs = {
-        max_results: 25,
-        ...(cleanQuery ? { query: cleanQuery } : { label_ids: ["INBOX"] }),
-        ...(pageToken ? { page_token: pageToken } : {}),
-      };
+      // En Gmail: si hay palabra clave, omitir label_ids: ["INBOX"] para buscar en toda la cuenta (incluyendo correos viejos/archivados)
+      const gmailArgs = cleanQuery
+        ? {
+            max_results: 50,
+            q: cleanQuery,
+            query: cleanQuery,
+            ...(pageToken ? { page_token: pageToken } : {}),
+          }
+        : {
+            max_results: 25,
+            label_ids: ["INBOX"],
+            ...(pageToken ? { page_token: pageToken } : {}),
+          };
 
       const res = await executeComposioTool(
         apiKey,
