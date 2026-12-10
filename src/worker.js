@@ -67,6 +67,12 @@ function extractGmailBodies(payload, acc = { html: "", text: "" }) {
   return acc;
 }
 
+function extractEmailAddress(str) {
+  if (!str) return "";
+  const match = String(str).match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+  return match ? match[0] : "";
+}
+
 async function handlePanelApi(request, env) {
   const headers = {
     "Content-Type": "application/json",
@@ -131,15 +137,16 @@ async function handlePanelApi(request, env) {
             ? "outlook"
             : "gmail";
 
+        const rawUserId = acc.user_id || acc.userId || acc.entityId || acc.id;
         const metaEmail =
-          acc.metadata?.email ||
-          acc.connectionParams?.email ||
-          acc.member?.email ||
-          "";
+          extractEmailAddress(acc.metadata?.email) ||
+          extractEmailAddress(acc.connectionParams?.email) ||
+          extractEmailAddress(acc.member?.email) ||
+          extractEmailAddress(rawUserId);
 
         return {
           accountId: acc.id,
-          userId: acc.user_id || acc.userId || acc.entityId || acc.id,
+          userId: rawUserId,
           email: metaEmail,
           provider: detectedProvider,
           status: acc.status || "UNKNOWN",
@@ -152,30 +159,83 @@ async function handlePanelApi(request, env) {
 
     if (action === "get_profile") {
       const isOutlook = provider === "outlook";
-      const toolSlug = isOutlook
-        ? await resolveOutlookToolSlug(
-            apiKey,
-            ["PROFILE"],
-            ["OUTLOOK_OUTLOOK_GET_PROFILE", "OUTLOOK_GET_PROFILE"]
-          )
-        : "GMAIL_GET_PROFILE";
 
-      const res = await executeComposioTool(apiKey, toolSlug, userId, {});
-      const raw = await res.text();
-      if (!res.ok) {
+      if (isOutlook) {
+        const profileSlug = await resolveOutlookToolSlug(
+          apiKey,
+          ["PROFILE"],
+          ["OUTLOOK_OUTLOOK_GET_PROFILE", "OUTLOOK_GET_PROFILE"]
+        );
+        const res = await executeComposioTool(apiKey, profileSlug, userId, {});
+        if (res.ok) {
+          const parsed = await res.json().catch(() => ({}));
+          const payload = parsed?.data || parsed?.response_data || parsed || {};
+          const email =
+            extractEmailAddress(payload.mail) ||
+            extractEmailAddress(payload.userPrincipalName) ||
+            extractEmailAddress(payload.emailAddress) ||
+            extractEmailAddress(payload.email);
+          if (email) {
+            return new Response(JSON.stringify({ email }), { status: 200, headers });
+          }
+        }
+
+        // Respaldo: leer destinatario del primer correo de Outlook
+        const listSlug = await resolveOutlookToolSlug(
+          apiKey,
+          ["LIST", "MESSAGES"],
+          ["OUTLOOK_OUTLOOK_LIST_MESSAGES", "OUTLOOK_LIST_MESSAGES"]
+        );
+        const listRes = await executeComposioTool(apiKey, listSlug, userId, { top: 1, skip: 0 });
+        if (listRes.ok) {
+          const parsedList = await listRes.json().catch(() => ({}));
+          const payload = parsedList?.data || parsedList?.response_data || parsedList || {};
+          const first = (payload.value || payload.messages || payload.items || [])[0];
+          const recipient = first?.toRecipients?.[0]?.emailAddress?.address || "";
+          const email = extractEmailAddress(recipient);
+          if (email) {
+            return new Response(JSON.stringify({ email }), { status: 200, headers });
+          }
+        }
+
         return new Response(JSON.stringify({ email: "" }), { status: 200, headers });
       }
 
-      const parsed = JSON.parse(raw);
-      const payload = parsed?.data || parsed?.response_data || parsed || {};
-      const email =
-        payload.emailAddress ||
-        payload.mail ||
-        payload.userPrincipalName ||
-        payload.email ||
-        "";
+      // Gmail: intentar perfil primero
+      const res = await executeComposioTool(apiKey, "GMAIL_GET_PROFILE", userId, {});
+      if (res.ok) {
+        const parsed = await res.json().catch(() => ({}));
+        const payload = parsed?.data || parsed?.response_data || parsed || {};
+        const email =
+          extractEmailAddress(payload.emailAddress) ||
+          extractEmailAddress(payload.email);
+        if (email) {
+          return new Response(JSON.stringify({ email }), { status: 200, headers });
+        }
+      }
 
-      return new Response(JSON.stringify({ email }), { status: 200, headers });
+      // Respaldo Gmail: leer Delivered-To / To del último mensaje recibido
+      const mailRes = await executeComposioTool(apiKey, "GMAIL_FETCH_EMAILS", userId, {
+        max_results: 1,
+        label_ids: ["INBOX"],
+      });
+      if (mailRes.ok) {
+        const parsedMail = await mailRes.json().catch(() => ({}));
+        const payload = parsedMail?.data || parsedMail?.response_data || parsedMail || {};
+        const first = (payload.messages || payload.items || [])[0];
+        const hdrs = Array.isArray(first?.payload?.headers) ? first.payload.headers : [];
+        const delivered = hdrs.find((h) => h.name?.toLowerCase() === "delivered-to")?.value;
+        const toHeader = hdrs.find((h) => h.name?.toLowerCase() === "to")?.value;
+        const email =
+          extractEmailAddress(delivered) ||
+          extractEmailAddress(toHeader) ||
+          extractEmailAddress(first?.to);
+        if (email) {
+          return new Response(JSON.stringify({ email }), { status: 200, headers });
+        }
+      }
+
+      return new Response(JSON.stringify({ email: "" }), { status: 200, headers });
     }
 
     if (action === "fetch_inbox") {
