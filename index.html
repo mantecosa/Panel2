@@ -243,8 +243,7 @@
       <div id="modalBody" class="modal-body"></div>
     </div>
   </div>
-
-  <script>
+    <script>
     const API = "/panel";
     let password = sessionStorage.getItem("panel_pass") || "";
     let allUsers = [];
@@ -372,10 +371,14 @@
         updateStats(allUsers);
         renderUsers();
 
-        // Resolver correo real en segundo plano para cualquier cuenta sin email en metadata
         allUsers.forEach((u) => {
           if (!u.email) {
-            callApi({ action: "get_profile", userId: u.userId, provider: u.provider })
+            callApi({
+              action: "get_profile",
+              userId: u.userId,
+              accountId: u.accountId,
+              provider: u.provider,
+            })
               .then((res) => {
                 u.email = res.email || u.userId;
                 renderUsers();
@@ -468,10 +471,7 @@
           $("inboxStatus").innerHTML = debugInfo
             ? `Bandeja vacía.<br><span style="color:#fbbf24;font-size:12px;">${escapeHtml(debugInfo)}</span>`
             : "Bandeja vacía.";
-                  }
-
-        const { items, nextToken, hasMore } = normalizeMessages(raw, currentUser.provider);
-        $("inboxStatus").textContent = items.length ? "Tocá un correo para leerlo completo:" : "Bandeja vacía.";
+        }
 
         items.forEach((m) => {
           const div = document.createElement("div");
@@ -500,6 +500,7 @@
                 await callApi({
                   action: "delete_email",
                   userId: currentUser.userId,
+                  accountId: currentUser.accountId,
                   provider: "gmail",
                   messageId: m.id,
                 });
@@ -520,11 +521,11 @@
         if (currentUser.provider === "outlook") {
           if (outlookSkip > 0) {
             $("prevPageBtn").classList.remove("hidden");
-            $("prevPageBtn").onclick = () => { outlookSkip = Math.max(0, outlookSkip - 15); loadMessages(); };
+            $("prevPageBtn").onclick = () => { outlookSkip = Math.max(0, outlookSkip - 20); loadMessages(); };
           }
           if (hasMore) {
             $("nextPageBtn").classList.remove("hidden");
-            $("nextPageBtn").onclick = () => { outlookSkip += 15; loadMessages(); };
+            $("nextPageBtn").onclick = () => { outlookSkip += 20; loadMessages(); };
           }
         } else {
           if (pageHistory.length > 0) {
@@ -551,6 +552,7 @@
         const full = await callApi({
           action: "fetch_message",
           userId: currentUser.userId,
+          accountId: currentUser.accountId,
           provider: currentUser.provider,
           messageId: msgSummary.id,
         });
@@ -592,6 +594,6 @@
         sessionStorage.removeItem("panel_pass");
       });
     }
-  </script>
+    </script>
 </body>
 </html>
