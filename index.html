@@ -140,10 +140,18 @@
     .search-bar-box {
       display: flex;
       gap: 8px;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
       flex-wrap: wrap;
     }
     .search-bar-box input { flex: 1; min-width: 220px; }
+
+    mark.hl {
+      background: #facc15;
+      color: #0b0e14;
+      padding: 0 3px;
+      border-radius: 4px;
+      font-weight: 700;
+    }
 
     .mail-item {
       padding: 14px;
@@ -288,18 +296,18 @@
           <button id="reloadInboxBtn" class="secondary">Recargar bandeja</button>
         </div>
 
-        <!-- Buscador de correos (filtrado instantáneo + búsqueda en servidor) -->
+        <!-- Buscador profundo en toda la cuenta -->
         <div class="search-bar-box">
           <input
             id="mailSearchInput"
             type="text"
-            placeholder="Filtrar por correo, asunto o mensaje (Enter para buscar en toda la cuenta)..."
+            placeholder="Buscar palabra clave en toda la cuenta (ej: agua, código, banco)..."
           />
           <button id="mailSearchBtn">Buscar</button>
           <button id="mailClearSearchBtn" class="secondary hidden">Limpiar</button>
         </div>
 
-        <div id="inboxStatus" class="muted" style="margin-bottom:8px;"></div>
+        <div id="inboxStatus" class="muted" style="margin-bottom:10px;"></div>
         <div id="messagesList"></div>
 
         <div class="row between" style="margin-top:16px;">
@@ -331,6 +339,7 @@
     let currentUser = null;
     let loadedMessages = [];
     let activeServerQuery = "";
+    let searchDebounceTimer = null;
     let pageToken = "";
     let pageHistory = [];
     let outlookSkip = 0;
@@ -385,6 +394,7 @@
     $("refreshBtn").onclick = () => loadUsers();
 
     $("backToUsersBtn").onclick = () => {
+      clearTimeout(searchDebounceTimer);
       currentUser = null;
       loadedMessages = [];
       showScreen("usersView");
@@ -413,34 +423,45 @@
       renderUsers();
     });
 
-    // Buscador híbrido en bandeja de entrada
+    // Buscador automático + manual en toda la casilla
     $("mailSearchInput").addEventListener("input", () => {
       const val = $("mailSearchInput").value.trim();
       $("mailClearSearchBtn").classList.toggle("hidden", !val && !activeServerQuery);
+
+      // Primero filtrar lo ya visible al instante
       renderFilteredMessages();
+
+      // Luego disparar búsqueda profunda en el servidor tras 600ms sin escribir
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => {
+        if (val !== activeServerQuery) {
+          runServerMailSearch();
+        }
+      }, 600);
     });
 
     $("mailSearchInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
+        clearTimeout(searchDebounceTimer);
         runServerMailSearch();
       }
     });
 
-    $("mailSearchBtn").onclick = () => runServerMailSearch();
+    $("mailSearchBtn").onclick = () => {
+      clearTimeout(searchDebounceTimer);
+      runServerMailSearch();
+    };
 
     $("mailClearSearchBtn").onclick = () => {
+      clearTimeout(searchDebounceTimer);
       $("mailSearchInput").value = "";
       $("mailClearSearchBtn").classList.add("hidden");
-      if (activeServerQuery) {
-        activeServerQuery = "";
-        pageToken = "";
-        pageHistory = [];
-        outlookSkip = 0;
-        loadMessages();
-      } else {
-        renderFilteredMessages();
-      }
+      activeServerQuery = "";
+      pageToken = "";
+      pageHistory = [];
+      outlookSkip = 0;
+      loadMessages();
     };
 
     function runServerMailSearch() {
@@ -507,7 +528,7 @@
         info.appendChild(sub);
 
         const btn = document.createElement("button");
-        btn.textContent = "Abrir bandeja →";
+        btn.textContent = "Inspeccionar";
         btn.onclick = (e) => {
           e.stopPropagation();
           openInbox(u);
@@ -587,7 +608,7 @@
             date: m.receivedDateTime || m.sentDateTime || m.date || "",
             snippet: m.bodyPreview || m.snippet || "",
           })),
-          hasMore: list.length >= 25,
+          hasMore: !activeServerQuery && list.length >= 25,
           debugInfo: raw?.debugInfo || "",
         };
       }
@@ -612,7 +633,7 @@
 
     async function loadMessages() {
       $("inboxStatus").textContent = activeServerQuery
-        ? `Buscando "${activeServerQuery}" en toda la cuenta...`
+        ? `Buscando "${activeServerQuery}" en todo el historial de la cuenta...`
         : "Cargando mensajes...";
       $("messagesList").innerHTML = "";
       $("prevPageBtn").classList.add("hidden");
@@ -634,9 +655,9 @@
 
         if (!items.length) {
           $("inboxStatus").innerHTML = debugInfo
-            ? `Bandeja vacía.<br><span style="color:#fbbf24;font-size:12px;">${escapeHtml(debugInfo)}</span>`
+            ? `Sin resultados.<br><span style="color:#fbbf24;font-size:12px;">${escapeHtml(debugInfo)}</span>`
             : activeServerQuery
-              ? `No se encontraron correos para "${escapeHtml(activeServerQuery)}".`
+              ? `No se encontraron correos que contengan "${escapeHtml(activeServerQuery)}" en toda la cuenta.`
               : "Bandeja vacía.";
         } else {
           renderFilteredMessages();
@@ -666,28 +687,43 @@
       }
     }
 
+    function highlightText(text, term) {
+      const safe = escapeHtml(text);
+      if (!term) return safe;
+      const escapedTerm = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = new RegExp(`(${escapedTerm})`, "gi");
+      return safe.replace(regex, '<mark class="hl">$1</mark>');
+    }
+
     function renderFilteredMessages() {
-      const term = $("mailSearchInput").value.trim().toLowerCase();
-      const visible = loadedMessages.filter((m) => {
-        if (!term) return true;
-        return (
-          (m.from || "").toLowerCase().includes(term) ||
-          (m.subject || "").toLowerCase().includes(term) ||
-          (m.snippet || "").toLowerCase().includes(term)
-        );
-      });
+      const term = $("mailSearchInput").value.trim();
+      const lowerTerm = term.toLowerCase();
+
+      // Si ya ejecutamos búsqueda en el servidor, mostramos todos los devueltos por el servidor
+      // (porque la palabra puede estar dentro del cuerpo completo aunque no salga en el snippet corto)
+      const visible =
+        activeServerQuery && activeServerQuery.toLowerCase() === lowerTerm
+          ? loadedMessages
+          : loadedMessages.filter((m) => {
+              if (!lowerTerm) return true;
+              return (
+                (m.from || "").toLowerCase().includes(lowerTerm) ||
+                (m.subject || "").toLowerCase().includes(lowerTerm) ||
+                (m.snippet || "").toLowerCase().includes(lowerTerm)
+              );
+            });
 
       $("messagesList").innerHTML = "";
 
       if (visible.length === 0) {
         $("inboxStatus").textContent = term
-          ? `0 coincidencias en esta página. Tocá "Buscar" o Enter para buscar "${$("mailSearchInput").value.trim()}" en toda la casilla.`
+          ? `Buscando "${term}" en todo el historial de la cuenta...`
           : "No hay mensajes para mostrar.";
         return;
       }
 
       $("inboxStatus").textContent = activeServerQuery
-        ? `Resultados para "${activeServerQuery}" (${visible.length}): tocá un correo para leerlo completo.`
+        ? `Se encontraron ${visible.length} correo(s) con "${activeServerQuery}": tocá cualquiera para leerlo completo.`
         : `Mostrando ${visible.length} mensaje(s): tocá cualquiera para leerlo completo.`;
 
       visible.forEach((m) => {
@@ -699,9 +735,9 @@
 
         const left = document.createElement("div");
         left.style.flex = "1";
-        left.innerHTML = `<div class="mail-subject">${escapeHtml(m.subject)}</div>
-          <div class="mail-sender">${escapeHtml(m.from)} <span class="muted">• ${escapeHtml(m.date)}</span></div>
-          <div class="mail-snippet">${escapeHtml(m.snippet).slice(0, 160)}</div>`;
+        left.innerHTML = `<div class="mail-subject">${highlightText(m.subject, term)}</div>
+          <div class="mail-sender">${highlightText(m.from, term)} <span class="muted">• ${escapeHtml(m.date)}</span></div>
+          <div class="mail-snippet">${highlightText(String(m.snippet || "").slice(0, 180), term)}</div>`;
 
         top.appendChild(left);
 
