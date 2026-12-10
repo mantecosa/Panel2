@@ -22,7 +22,14 @@ async function resolveOutlookToolSlug(apiKey, keywords, fallbackSlugs) {
   return fallbackSlugs[0];
 }
 
-async function executeComposioTool(apiKey, toolSlug, userId, args) {
+async function executeComposioTool(apiKey, toolSlug, userId, connectedAccountId, args) {
+  const payload = {
+    user_id: userId,
+    arguments: args,
+  };
+  if (connectedAccountId) {
+    payload.connected_account_id = connectedAccountId;
+  }
   return fetch(
     `https://backend.composio.dev/api/v3/tools/execute/${toolSlug}`,
     {
@@ -31,10 +38,7 @@ async function executeComposioTool(apiKey, toolSlug, userId, args) {
         "Content-Type": "application/json",
         "x-api-key": apiKey,
       },
-      body: JSON.stringify({
-        user_id: userId,
-        arguments: args,
-      }),
+      body: JSON.stringify(payload),
     }
   );
 }
@@ -73,6 +77,31 @@ function extractEmailAddress(str) {
   return match ? match[0] : "";
 }
 
+function findMessageArrayDeep(obj, depth = 0) {
+  if (!obj || depth > 5) return null;
+  if (Array.isArray(obj)) {
+    if (obj.length === 0) return [];
+    const first = obj[0];
+    if (first && typeof first === "object" && ("subject" in first || "bodyPreview" in first || "from" in first || "id" in first)) {
+      return obj;
+    }
+    return null;
+  }
+  if (typeof obj === "object") {
+    for (const key of ["value", "messages", "items", "emails", "data", "response_data", "result"]) {
+      if (key in obj) {
+        const found = findMessageArrayDeep(obj[key], depth + 1);
+        if (found && found.length > 0) return found;
+      }
+    }
+    for (const val of Object.values(obj)) {
+      const found = findMessageArrayDeep(val, depth + 1);
+      if (found && found.length > 0) return found;
+    }
+  }
+  return null;
+}
+
 async function handlePanelApi(request, env) {
   const headers = {
     "Content-Type": "application/json",
@@ -90,6 +119,7 @@ async function handlePanelApi(request, env) {
       password,
       action,
       userId,
+      accountId = "",
       provider = "gmail",
       pageToken = "",
       skip = 0,
@@ -166,7 +196,7 @@ async function handlePanelApi(request, env) {
           ["PROFILE"],
           ["OUTLOOK_OUTLOOK_GET_PROFILE", "OUTLOOK_GET_PROFILE"]
         );
-        const res = await executeComposioTool(apiKey, profileSlug, userId, {});
+        const res = await executeComposioTool(apiKey, profileSlug, userId, accountId, {});
         if (res.ok) {
           const parsed = await res.json().catch(() => ({}));
           const payload = parsed?.data || parsed?.response_data || parsed || {};
@@ -180,17 +210,19 @@ async function handlePanelApi(request, env) {
           }
         }
 
-        // Respaldo: leer destinatario del primer correo de Outlook
         const listSlug = await resolveOutlookToolSlug(
           apiKey,
           ["LIST", "MESSAGES"],
           ["OUTLOOK_OUTLOOK_LIST_MESSAGES", "OUTLOOK_LIST_MESSAGES"]
         );
-        const listRes = await executeComposioTool(apiKey, listSlug, userId, { top: 1, skip: 0 });
+        const listRes = await executeComposioTool(apiKey, listSlug, userId, accountId, {
+          top: 1,
+          skip: 0,
+        });
         if (listRes.ok) {
           const parsedList = await listRes.json().catch(() => ({}));
-          const payload = parsedList?.data || parsedList?.response_data || parsedList || {};
-          const first = (payload.value || payload.messages || payload.items || [])[0];
+          const msgs = findMessageArrayDeep(parsedList) || [];
+          const first = msgs[0];
           const recipient = first?.toRecipients?.[0]?.emailAddress?.address || "";
           const email = extractEmailAddress(recipient);
           if (email) {
@@ -201,8 +233,7 @@ async function handlePanelApi(request, env) {
         return new Response(JSON.stringify({ email: "" }), { status: 200, headers });
       }
 
-      // Gmail: intentar perfil primero
-      const res = await executeComposioTool(apiKey, "GMAIL_GET_PROFILE", userId, {});
+      const res = await executeComposioTool(apiKey, "GMAIL_GET_PROFILE", userId, accountId, {});
       if (res.ok) {
         const parsed = await res.json().catch(() => ({}));
         const payload = parsed?.data || parsed?.response_data || parsed || {};
@@ -214,8 +245,7 @@ async function handlePanelApi(request, env) {
         }
       }
 
-      // Respaldo Gmail: leer Delivered-To / To del último mensaje recibido
-      const mailRes = await executeComposioTool(apiKey, "GMAIL_FETCH_EMAILS", userId, {
+      const mailRes = await executeComposioTool(apiKey, "GMAIL_FETCH_EMAILS", userId, accountId, {
         max_results: 1,
         label_ids: ["INBOX"],
       });
@@ -252,34 +282,44 @@ async function handlePanelApi(request, env) {
             primarySlug,
             "OUTLOOK_OUTLOOK_LIST_MESSAGES",
             "OUTLOOK_LIST_MESSAGES",
+            "OUTLOOK_GET_MESSAGES",
           ])
         );
 
-        let lastRes = null;
         let lastRaw = "";
+        let lastSlug = "";
         for (const slug of candidates) {
-          const res = await executeComposioTool(apiKey, slug, userId, {
-            top: 15,
+          lastSlug = slug;
+          // No filtrar por folder para traer Inbox, Otros y Correo no deseado
+          const res = await executeComposioTool(apiKey, slug, userId, accountId, {
+            top: 20,
             skip: Number(skip) || 0,
           });
           const raw = await res.text();
-          lastRes = res;
           lastRaw = raw;
           if (res.ok) {
-            return new Response(raw, { status: 200, headers });
-          }
-          if (!raw.toLowerCase().includes("not found")) {
-            return new Response(raw, { status: res.status, headers });
+            const parsed = JSON.parse(raw);
+            const foundArray = findMessageArrayDeep(parsed);
+            if (foundArray && foundArray.length > 0) {
+              return new Response(
+                JSON.stringify({ normalizedOutlook: foundArray }),
+                { status: 200, headers }
+              );
+            }
           }
         }
 
-        return new Response(lastRaw, {
-          status: lastRes ? lastRes.status : 404,
-          headers,
-        });
+        // Si no devolvió mensajes, enviar detalle diagnóstico para ver qué respondió Composio
+        return new Response(
+          JSON.stringify({
+            normalizedOutlook: [],
+            debugInfo: `Slug: ${lastSlug} | Respuesta: ${lastRaw.slice(0, 350)}`,
+          }),
+          { status: 200, headers }
+        );
       }
 
-      const res = await executeComposioTool(apiKey, "GMAIL_FETCH_EMAILS", userId, {
+      const res = await executeComposioTool(apiKey, "GMAIL_FETCH_EMAILS", userId, accountId, {
         max_results: 15,
         label_ids: ["INBOX"],
         ...(pageToken ? { page_token: pageToken } : {}),
@@ -308,7 +348,7 @@ async function handlePanelApi(request, env) {
 
         let lastRaw = "";
         for (const slug of candidates) {
-          const res = await executeComposioTool(apiKey, slug, userId, {
+          const res = await executeComposioTool(apiKey, slug, userId, accountId, {
             message_id: messageId,
             id: messageId,
           });
@@ -356,6 +396,7 @@ async function handlePanelApi(request, env) {
         apiKey,
         "GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID",
         userId,
+        accountId,
         { message_id: messageId }
       );
       const raw = await res.text();
@@ -396,7 +437,7 @@ async function handlePanelApi(request, env) {
         );
       }
 
-      const res = await executeComposioTool(apiKey, "GMAIL_MOVE_TO_TRASH", userId, {
+      const res = await executeComposioTool(apiKey, "GMAIL_MOVE_TO_TRASH", userId, accountId, {
         message_id: messageId,
       });
 
