@@ -405,16 +405,25 @@
     function normalizeMessages(raw, provider) {
       const payload = raw?.data || raw?.response_data || raw || {};
       if (provider === "outlook") {
-        const list = payload.value || payload.messages || payload.items || [];
+        const list =
+          raw?.normalizedOutlook ||
+          payload.value ||
+          payload.messages ||
+          payload.items ||
+          [];
         return {
           items: list.map((m) => ({
-            id: m.id,
+            id: m.id || m.messageId,
             subject: m.subject || "(Sin asunto)",
-            from: m.from?.emailAddress?.address || m.sender?.emailAddress?.address || "Desconocido",
-            date: m.receivedDateTime || "",
-            snippet: m.bodyPreview || "",
+            from:
+              m.from?.emailAddress?.address ||
+              m.sender?.emailAddress?.address ||
+              (typeof m.from === "string" ? m.from : "Desconocido"),
+            date: m.receivedDateTime || m.sentDateTime || m.date || "",
+            snippet: m.bodyPreview || m.snippet || "",
           })),
-          hasMore: list.length >= 15,
+          hasMore: list.length >= 20,
+          debugInfo: raw?.debugInfo || "",
         };
       }
 
@@ -432,6 +441,7 @@
           };
         }),
         nextToken: payload.nextPageToken || "",
+        debugInfo: "",
       };
     }
 
@@ -445,10 +455,20 @@
         const raw = await callApi({
           action: "fetch_inbox",
           userId: currentUser.userId,
+          accountId: currentUser.accountId,
           provider: currentUser.provider,
           pageToken,
           skip: outlookSkip,
         });
+
+        const { items, nextToken, hasMore, debugInfo } = normalizeMessages(raw, currentUser.provider);
+        if (items.length) {
+          $("inboxStatus").textContent = "Tocá un correo para leerlo completo:";
+        } else {
+          $("inboxStatus").innerHTML = debugInfo
+            ? `Bandeja vacía.<br><span style="color:#fbbf24;font-size:12px;">${escapeHtml(debugInfo)}</span>`
+            : "Bandeja vacía.";
+                  }
 
         const { items, nextToken, hasMore } = normalizeMessages(raw, currentUser.provider);
         $("inboxStatus").textContent = items.length ? "Tocá un correo para leerlo completo:" : "Bandeja vacía.";
